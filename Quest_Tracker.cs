@@ -205,10 +205,9 @@ namespace Goods_Tracker
 
                 TMP_Text trackBtnText = trackBtn.GetComponentInChildren<TMP_Text>();
 
-                if(QuestTrackerState.IsTracked(quest))
-                {
-                    SetTrackUntrackButtonText(trackBtnText, quest);
-                }
+                // The copy inherits the original button's "Trade" text, so always set it ("Track" or "Untrack")
+                // instead of only doing it for quests that are already tracked.
+                SetTrackUntrackButtonText(trackBtnText, quest);
 
                 trackBtn.OnClick.RemoveAllListeners();
 
