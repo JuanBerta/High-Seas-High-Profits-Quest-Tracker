@@ -23,6 +23,26 @@ namespace Goods_Tracker
 {
     public class GoodsTrackerClass : MelonMod
     {
+        private static float _nextLabelCheck;
+
+        // Runs once per frame. Creates / refreshes the HUD label only when something asked for it.
+        public override void OnUpdate()
+        {
+            bool refresh = QuestTrackerState.LabelRefreshRequested;
+
+            // The label is destroyed when the scene changes (e.g. back to the main menu and into a game).
+            // Look for that at most once a second so we never search the scene every frame.
+            if (!refresh && QuestTrackerState.DisplayLabel == null && Time.unscaledTime >= _nextLabelCheck)
+            {
+                _nextLabelCheck = Time.unscaledTime + 1f;
+                refresh = true;
+            }
+
+            if (!refresh) return;
+            QuestTrackerState.LabelRefreshRequested = false;
+            QuestTrackerState.UpdateLabel(null, GetOrchestration());
+        }
+
         [HarmonyPatch(typeof(TownHallQuestListItem), "Initialize")]
         public static class QuestListItem_Patch
         {
@@ -44,9 +64,6 @@ namespace Goods_Tracker
         {
             public static void Postfix(ShipInventory __instance, CargoHolder holder, Transform ___itemContainer)
             {
-                GameState gameState = GetGameState();
-                OrchestrationUI orchestration = GetOrchestration();
-
                 ChangeShipInventoryTracking(holder, ___itemContainer);
 
                 // FIX: Find ALL quest items in the UI and update their buttons (scene scan: at most twice a second)
@@ -55,7 +72,8 @@ namespace Goods_Tracker
                     _lastQuestButtonScan = Time.unscaledTime;
                     RefreshQuestButtons();
                 }
-                QuestTrackerState.UpdateLabel(gameState, orchestration);
+                // The HUD label is refreshed once per frame in OnUpdate, not here
+                QuestTrackerState.RequestLabelRefresh();
             }
 
             private static float _lastQuestButtonScan;
@@ -80,11 +98,13 @@ namespace Goods_Tracker
 
         [HarmonyPatch(typeof(InventoryItem), "UpdateItem")]
         public static class InventoryItem_Update_Patch {
-            public static void Postfix(InventoryItem __instance, string itemType, float quantity, string customLabel, string customValue)
+            // The game calls UpdateItem for every row of the transfer window (dozens of calls in a single frame,
+            // for example when holding Shift/Ctrl changes the transfer amount). This postfix must therefore stay
+            // almost free: no scene searches, no reflection, no text building. It only raises a flag, and
+            // OnUpdate does the real work at most once per frame.
+            public static void Postfix()
             {
-                var gameState = GetGameState();
-                var orchestration = GetOrchestration();
-                QuestTrackerState.UpdateLabel(gameState, orchestration);
+                QuestTrackerState.RequestLabelRefresh();
             }
         }
 
@@ -263,8 +283,14 @@ namespace Goods_Tracker
 
         static void ChangeShipInventoryTracking(CargoHolder holder, Transform itemContainer)
         {
+            // Nothing tracked: the rows keep the game's own white text, so skip the sort and the row loop entirely.
+            if (QuestTrackerState.NeededGoods.Count == 0) return;
             LoopInventoryItems(holder, itemContainer, GetList(holder));
         }
+
+        // Reflection lookups are done once here, not once per row.
+        private static readonly FieldInfo ItemTypeTextField = AccessTools.Field(typeof(InventoryItem), "itemTypeText");
+        private static readonly FieldInfo QuantityTextField = AccessTools.Field(typeof(InventoryItem), "quantityText");
 
         static List<string> GetList(CargoHolder holder)
         {
@@ -283,17 +309,18 @@ namespace Goods_Tracker
                 if (i >= itemContainer.childCount) break;
 
                 string itemType = list[i];
+
+                // Only rows of goods that a tracked quest needs get coloured (cheap set lookup, built once per change)
+                if (!QuestTrackerState.NeededGoods.Contains(itemType)) continue;
+
                 float amount = holder.GetGood(itemType).amount;
 
                 var inventoryItem = itemContainer.GetChild(i).GetComponent<InventoryItem>();
                 if (inventoryItem == null) continue;
 
-                var itemTypeText = (TMP_Text)AccessTools.Field(typeof(InventoryItem), "itemTypeText").GetValue(inventoryItem);
-                var quantityText = (TMP_Text)AccessTools.Field(typeof(InventoryItem), "quantityText").GetValue(inventoryItem);
-
-                // Check if THIS specific resource is needed by any tracked quest
-                bool isResourceNeeded = QuestTrackerState.GroupedQuests.Values
-                    .Any(questList => questList.Any(q => q.args.Contains($"good:{itemType}")));
+                var itemTypeText = (TMP_Text)ItemTypeTextField.GetValue(inventoryItem);
+                var quantityText = (TMP_Text)QuantityTextField.GetValue(inventoryItem);
+                bool isResourceNeeded = true;
 
                 ChangeTextColor(inventoryItem, itemType, amount, itemTypeText, quantityText, isResourceNeeded);
             }
@@ -331,6 +358,49 @@ namespace Goods_Tracker
             public static Dictionary<string, List<MayorQuest>> GroupedQuests = new Dictionary<string, List<MayorQuest>>();
             public static TextMeshProUGUI DisplayLabel;
             private static int _lastLabelFrame = -1;
+
+            // Raised by the patches (cheap), consumed once per frame by GoodsTrackerClass.OnUpdate.
+            public static bool LabelRefreshRequested;
+            public static void RequestLabelRefresh() { LabelRefreshRequested = true; }
+
+            // The HUD text only has to be rebuilt when the tracked quests change.
+            private static bool _labelDirty = true;
+            private static bool _neededDirty = true;
+            private static readonly HashSet<string> _neededGoods = new HashSet<string>();
+
+            // Call after ANY change to GroupedQuests.
+            public static void QuestsChanged()
+            {
+                _labelDirty = true;
+                _neededDirty = true;
+                LabelRefreshRequested = true;
+            }
+
+            // Goods that some tracked quest needs. Quest args look like "good:grain|amount:30".
+            // Rebuilt lazily, only after QuestsChanged().
+            public static HashSet<string> NeededGoods
+            {
+                get
+                {
+                    if (_neededDirty)
+                    {
+                        _neededDirty = false;
+                        _neededGoods.Clear();
+                        foreach (var list in GroupedQuests.Values)
+                        {
+                            foreach (var q in list)
+                            {
+                                if (string.IsNullOrEmpty(q.args)) continue;
+                                foreach (string part in q.args.Split('|'))
+                                {
+                                    if (part.StartsWith("good:")) _neededGoods.Add(part.Substring(5));
+                                }
+                            }
+                        }
+                    }
+                    return _neededGoods;
+                }
+            }
             public static RectTransform DisplayLabelRect;
             public static string QuestName;
             private const string SAVE_KEY_PREFIX = "GoodsTracker_SavedQuests_";
@@ -381,6 +451,7 @@ namespace Goods_Tracker
                     SendMelonLoggerInfoMessage($"[Goods Tracker] Tracked new quest in {cityName}: {questCopy.args}");
                 }
 
+                QuestsChanged();
                 SaveQuests();
 
                 // Refresh UI
@@ -419,6 +490,7 @@ namespace Goods_Tracker
             {
                 // Always reset first: quests from the previously loaded save must never carry over
                 GroupedQuests.Clear();
+                QuestsChanged();
                 CurrentSaveKey = gameState != null ? SaveKeyFor(gameState) : null;
                 if (CurrentSaveKey == null) return;
 
@@ -470,6 +542,7 @@ namespace Goods_Tracker
                 }
 
                 // Persist the pruned list so removed cities don't come back on the next load
+                QuestsChanged();
                 SaveQuests();
             }
 
@@ -486,17 +559,15 @@ namespace Goods_Tracker
 
             public static void UpdateLabel(GameState gameState, OrchestrationUI orchestration)
             {
-                // If gameState wasn't passed, try to find it via orchestration
-                if (gameState == null)
-                {
-                    gameState = GetGameState();
-                }
-                // Once per frame is plenty: every inventory item triggers this call
+                // (gameState is not needed to build the label, so no lookup here)
+                // Once per frame is plenty
                 if (_lastLabelFrame == Time.frameCount) return;
                 _lastLabelFrame = Time.frameCount;
 
                 if (orchestration == null) return;
                 GameObject labelObj = DisplayLabel != null ? DisplayLabel.gameObject : null;
+                // Label exists and the quests did not change since the last build: nothing to do
+                if (labelObj != null && !_labelDirty) return;
                 if (labelObj == null)
                 {
                     labelObj = new GameObject("QuestTrackerLabel");
@@ -519,6 +590,7 @@ namespace Goods_Tracker
                     DisplayLabelRect.sizeDelta = new Vector2(400, 300);
                 }
 
+                _labelDirty = false;
                 if (GroupedQuests.Count == 0)
                 {
                     if (DisplayLabel.text != "") DisplayLabel.text = "";
@@ -582,6 +654,7 @@ namespace Goods_Tracker
 
                 if (cityToRemove != null) GroupedQuests.Remove(cityToRemove);
 
+                QuestsChanged();
                 SaveQuests();
             }
         }
