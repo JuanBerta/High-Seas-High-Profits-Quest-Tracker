@@ -415,15 +415,10 @@ namespace Goods_Tracker
 
             public static void ToggleQuest(MayorQuest quest, string cityName)
             {
+                // Tracking does not depend on a ship being selected (the town hall can be open without one),
+                // so only the game state itself is required here.
                 GameState gameState = GetGameState();
-                var townHallQuestListItem = UnityEngine.GameObject.FindAnyObjectByType<TownHallQuestListItem>();
-
-                var tradeBtn = GetTradeBtn(townHallQuestListItem);
-                var trackBtn = GetTrackButton(townHallQuestListItem);
-                var trackBtnText = GetTrackBtnText(trackBtn);
-
-                // Safety check: if no ship is selected, we can't update inventory colors anyway
-                if (gameState == null || gameState.selectedShip == null) return;
+                if (gameState == null) return;
 
                 if (!GroupedQuests.ContainsKey(cityName))
                 {
